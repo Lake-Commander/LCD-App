@@ -74,29 +74,29 @@ export const CompositeCanvas: React.FC<CompositeCanvasProps> = ({
         {/* Layer 2: Proportionally Transformed Cutout */}
         {localFrame && layout && (
           <Group transform={groupTransforms}>
-            {/* Base Photo Subject */}
-            <SkiaImage
-              image={localFrame}
-              x={layout.x}
-              y={layout.y}
-              width={layout.width}
-              height={layout.height}
-              fit="contain"
-            />
-
-            {/* Segmented Alpha Mask */}
-            {localMask && (
+            <Group layer>
               <SkiaImage
-                image={localMask}
+                image={localFrame}
                 x={layout.x}
                 y={layout.y}
                 width={layout.width}
                 height={layout.height}
                 fit="contain"
-              >
-                <Paint blendMode="dstIn" />
-              </SkiaImage>
-            )}
+              />
+
+              {localMask && (
+                <SkiaImage
+                  image={localMask}
+                  x={layout.x}
+                  y={layout.y}
+                  width={layout.width}
+                  height={layout.height}
+                  fit="fill"
+                >
+                  <Paint blendMode="dstIn" />
+                </SkiaImage>
+              )}
+            </Group>
           </Group>
         )}
       </Canvas>

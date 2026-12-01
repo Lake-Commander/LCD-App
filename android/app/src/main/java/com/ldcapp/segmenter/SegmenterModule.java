@@ -27,7 +27,9 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 
 public class SegmenterModule extends ReactContextBaseJavaModule {
-    private InterpreterApi tfliteInterpreter;
+    private volatile InterpreterApi tfliteInterpreter;
+    private volatile boolean modelLoading = true;
+    private volatile String modelLoadError;
     private final int MODEL_WIDTH = 256;
     private final int MODEL_HEIGHT = 256;
     private final int CHANNELS = 3;
@@ -61,45 +63,63 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
                 .build();
 
             TfLite.initialize(getReactApplicationContext(), initOptions)
-                .addOnSuccessListener(unused -> {
-                    try {
-                        MappedByteBuffer modelBuffer = loadModelFile("selfie_segmenter.tflite");
-                        InterpreterApi.Options options = new InterpreterApi.Options()
-                            .setRuntime(TfLiteRuntime.FROM_SYSTEM_ONLY)
-                            .setNumThreads(4);
-
-                        tfliteInterpreter = InterpreterApi.create(modelBuffer, options);
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    }
-                })
-                .addOnFailureListener(e -> {
-                    try {
-                        MappedByteBuffer modelBuffer = loadModelFile("selfie_segmenter.tflite");
-                        InterpreterApi.Options options = new InterpreterApi.Options()
-                            .setNumThreads(4);
-                        tfliteInterpreter = InterpreterApi.create(modelBuffer, options);
-                    } catch (Exception ex) {
-                        ex.printStackTrace();
-                    }
-                });
+                .addOnSuccessListener(unused -> initializeInterpreter(true))
+                .addOnFailureListener(error -> initializeInterpreter(false));
         } catch (Exception e) {
-            e.printStackTrace();
+            initializeInterpreter(false);
+        }
+    }
+
+    private void initializeInterpreter(boolean systemRuntimeOnly) {
+        try {
+            MappedByteBuffer modelBuffer = loadModelFile("selfie_segmenter.tflite");
+            InterpreterApi.Options options = new InterpreterApi.Options().setNumThreads(4);
+            if (systemRuntimeOnly) {
+                options.setRuntime(TfLiteRuntime.FROM_SYSTEM_ONLY);
+            }
+            tfliteInterpreter = InterpreterApi.create(modelBuffer, options);
+            modelLoadError = null;
+            modelLoading = false;
+        } catch (Exception error) {
+            if (systemRuntimeOnly) {
+                initializeInterpreter(false);
+                return;
+            }
+            modelLoadError = error.getMessage() != null
+                ? error.getMessage()
+                : error.getClass().getSimpleName();
+            modelLoading = false;
         }
     }
 
     private MappedByteBuffer loadModelFile(String modelName) throws Exception {
-        AssetFileDescriptor fileDescriptor = getReactApplicationContext().getAssets().openFd(modelName);
-        FileInputStream inputStream = new FileInputStream(fileDescriptor.getFileDescriptor());
-        FileChannel fileChannel = inputStream.getChannel();
-        long startOffset = fileDescriptor.getStartOffset();
-        long declaredLength = fileDescriptor.getDeclaredLength();
-        return fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength);
+        try (
+            AssetFileDescriptor fileDescriptor = getReactApplicationContext().getAssets().openFd(modelName);
+            FileInputStream inputStream = new FileInputStream(fileDescriptor.getFileDescriptor());
+            FileChannel fileChannel = inputStream.getChannel()
+        ) {
+            long startOffset = fileDescriptor.getStartOffset();
+            long declaredLength = fileDescriptor.getDeclaredLength();
+            return fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength);
+        }
     }
 
     @ReactMethod
     public void isModelLoaded(Promise promise) {
         promise.resolve(tfliteInterpreter != null);
+    }
+
+    @ReactMethod
+    public void getModelStatus(Promise promise) {
+        WritableMap status = Arguments.createMap();
+        status.putBoolean("loaded", tfliteInterpreter != null);
+        status.putBoolean("loading", modelLoading);
+        if (modelLoadError == null) {
+            status.putNull("error");
+        } else {
+            status.putString("error", modelLoadError);
+        }
+        promise.resolve(status);
     }
 
     @ReactMethod
@@ -194,8 +214,8 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
         outputBuffer.rewind();
         byte[] maskBytes = new byte[MODEL_WIDTH * MODEL_HEIGHT];
         for (int i = 0; i < MODEL_WIDTH * MODEL_HEIGHT; i++) {
-            float confidence = outputBuffer.getFloat();
-            maskBytes[i] = (byte) (confidence > 0.5f ? 255 : 0);
+            float confidence = Math.max(0.0f, Math.min(1.0f, outputBuffer.getFloat()));
+            maskBytes[i] = (byte) Math.round(confidence * 255.0f);
         }
 
         String maskBase64 = Base64.encodeToString(maskBytes, Base64.NO_WRAP);
