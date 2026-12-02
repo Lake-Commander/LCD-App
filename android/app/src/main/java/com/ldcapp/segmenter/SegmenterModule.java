@@ -33,6 +33,7 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
     private final int MODEL_WIDTH = 256;
     private final int MODEL_HEIGHT = 256;
     private final int CHANNELS = 3;
+    private final int MAX_INFERENCE_IMAGE_SIZE = 1024;
 
     private final ByteBuffer inputBuffer;
     private final ByteBuffer outputBuffer;
@@ -129,9 +130,10 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
             return;
         }
 
+        Bitmap originalBitmap = null;
         try {
             byte[] decodedBytes = Base64.decode(base64Data, Base64.DEFAULT);
-            Bitmap originalBitmap = BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.length);
+            originalBitmap = BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.length);
             if (originalBitmap == null) {
                 promise.reject("E_DECODE", "Failed to decode input image.");
                 return;
@@ -140,6 +142,8 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
             processAndRunInference(originalBitmap, promise);
         } catch (Exception e) {
             promise.reject("E_SEGMENT", e.getMessage(), e);
+        } finally {
+            recycleBitmap(originalBitmap);
         }
     }
 
@@ -150,9 +154,25 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
             return;
         }
 
+        Bitmap originalBitmap = null;
+        Bitmap rotatedBitmap = null;
         try {
             String cleanPath = filePath.replace("file://", "");
-            Bitmap originalBitmap = BitmapFactory.decodeFile(cleanPath);
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(cleanPath, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                promise.reject("E_DECODE", "Could not read image dimensions: " + cleanPath);
+                return;
+            }
+
+            BitmapFactory.Options decodeOptions = new BitmapFactory.Options();
+            decodeOptions.inSampleSize = calculateInSampleSize(
+                bounds.outWidth,
+                bounds.outHeight,
+                MAX_INFERENCE_IMAGE_SIZE
+            );
+            originalBitmap = BitmapFactory.decodeFile(cleanPath, decodeOptions);
             if (originalBitmap == null) {
                 promise.reject("E_DECODE", "Failed to decode image from path: " + cleanPath);
                 return;
@@ -180,50 +200,89 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
                     break;
             }
 
-            Bitmap rotatedBitmap = Bitmap.createBitmap(
-                originalBitmap, 0, 0, 
-                originalBitmap.getWidth(), originalBitmap.getHeight(), 
-                matrix, true
-            );
+            if (matrix.isIdentity()) {
+                rotatedBitmap = originalBitmap;
+            } else {
+                rotatedBitmap = Bitmap.createBitmap(
+                    originalBitmap, 0, 0,
+                    originalBitmap.getWidth(), originalBitmap.getHeight(),
+                    matrix, true
+                );
+            }
 
             processAndRunInference(rotatedBitmap, promise);
         } catch (Exception e) {
             promise.reject("E_SEGMENT", e.getMessage(), e);
+        } finally {
+            recycleBitmap(rotatedBitmap);
+            if (rotatedBitmap != originalBitmap) {
+                recycleBitmap(originalBitmap);
+            }
         }
     }
 
     private synchronized void processAndRunInference(Bitmap originalBitmap, Promise promise) {
-        Bitmap scaledBitmap = Bitmap.createScaledBitmap(originalBitmap, MODEL_WIDTH, MODEL_HEIGHT, true);
+        Bitmap scaledBitmap = null;
+        try {
+            scaledBitmap = Bitmap.createScaledBitmap(
+                originalBitmap,
+                MODEL_WIDTH,
+                MODEL_HEIGHT,
+                true
+            );
 
-        inputBuffer.rewind();
-        scaledBitmap.getPixels(intValues, 0, MODEL_WIDTH, 0, 0, MODEL_WIDTH, MODEL_HEIGHT);
+            inputBuffer.clear();
+            scaledBitmap.getPixels(intValues, 0, MODEL_WIDTH, 0, 0, MODEL_WIDTH, MODEL_HEIGHT);
 
-        int pixelIndex = 0;
-        for (int i = 0; i < MODEL_HEIGHT; ++i) {
-            for (int j = 0; j < MODEL_WIDTH; ++j) {
-                final int val = intValues[pixelIndex++];
-                inputBuffer.putFloat(((val >> 16) & 0xFF) / 255.0f);
-                inputBuffer.putFloat(((val >> 8) & 0xFF) / 255.0f);
-                inputBuffer.putFloat((val & 0xFF) / 255.0f);
+            int pixelIndex = 0;
+            for (int i = 0; i < MODEL_HEIGHT; ++i) {
+                for (int j = 0; j < MODEL_WIDTH; ++j) {
+                    final int val = intValues[pixelIndex++];
+                    inputBuffer.putFloat(((val >> 16) & 0xFF) / 255.0f);
+                    inputBuffer.putFloat(((val >> 8) & 0xFF) / 255.0f);
+                    inputBuffer.putFloat((val & 0xFF) / 255.0f);
+                }
+            }
+
+            inputBuffer.rewind();
+            outputBuffer.clear();
+            tfliteInterpreter.run(inputBuffer, outputBuffer);
+
+            outputBuffer.rewind();
+            byte[] maskBytes = new byte[MODEL_WIDTH * MODEL_HEIGHT];
+            for (int i = 0; i < MODEL_WIDTH * MODEL_HEIGHT; i++) {
+                float confidence = Math.max(0.0f, Math.min(1.0f, outputBuffer.getFloat()));
+                maskBytes[i] = (byte) Math.round(confidence * 255.0f);
+            }
+
+            String maskBase64 = Base64.encodeToString(maskBytes, Base64.NO_WRAP);
+            WritableMap result = Arguments.createMap();
+            result.putString("mask", maskBase64);
+            result.putInt("width", MODEL_WIDTH);
+            result.putInt("height", MODEL_HEIGHT);
+
+            promise.resolve(result);
+        } catch (Exception e) {
+            promise.reject("E_INFERENCE", e.getMessage(), e);
+        } finally {
+            if (scaledBitmap != originalBitmap) {
+                recycleBitmap(scaledBitmap);
             }
         }
+    }
 
-        outputBuffer.rewind();
-        tfliteInterpreter.run(inputBuffer, outputBuffer);
-
-        outputBuffer.rewind();
-        byte[] maskBytes = new byte[MODEL_WIDTH * MODEL_HEIGHT];
-        for (int i = 0; i < MODEL_WIDTH * MODEL_HEIGHT; i++) {
-            float confidence = Math.max(0.0f, Math.min(1.0f, outputBuffer.getFloat()));
-            maskBytes[i] = (byte) Math.round(confidence * 255.0f);
+    private int calculateInSampleSize(int imageWidth, int imageHeight, int maxDimension) {
+        int sampleSize = 1;
+        while (imageWidth / (sampleSize * 2) >= maxDimension
+            || imageHeight / (sampleSize * 2) >= maxDimension) {
+            sampleSize *= 2;
         }
+        return sampleSize;
+    }
 
-        String maskBase64 = Base64.encodeToString(maskBytes, Base64.NO_WRAP);
-        WritableMap result = Arguments.createMap();
-        result.putString("mask", maskBase64);
-        result.putInt("width", MODEL_WIDTH);
-        result.putInt("height", MODEL_HEIGHT);
-
-        promise.resolve(result);
+    private void recycleBitmap(Bitmap bitmap) {
+        if (bitmap != null && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
     }
 }

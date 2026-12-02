@@ -35,6 +35,11 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
+      - name: Validate JavaScript and TypeScript
+        run: |
+          npm test -- --runInBand
+          npx tsc --noEmit
+
       - name: Create environment file
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
