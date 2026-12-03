@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
 import android.util.Base64;
+import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.exifinterface.media.ExifInterface;
 
@@ -34,6 +35,7 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
     private final int MODEL_HEIGHT = 256;
     private final int CHANNELS = 3;
     private final int MAX_INFERENCE_IMAGE_SIZE = 1024;
+    private final float FOREGROUND_THRESHOLD = 0.5f;
 
     private final ByteBuffer inputBuffer;
     private final ByteBuffer outputBuffer;
@@ -222,10 +224,21 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
     }
 
     private synchronized void processAndRunInference(Bitmap originalBitmap, Promise promise) {
+        Bitmap inferenceCrop = null;
         Bitmap scaledBitmap = null;
         try {
-            scaledBitmap = Bitmap.createScaledBitmap(
+            int cropSize = Math.min(originalBitmap.getWidth(), originalBitmap.getHeight());
+            int cropLeft = (originalBitmap.getWidth() - cropSize) / 2;
+            int cropTop = (originalBitmap.getHeight() - cropSize) / 2;
+            inferenceCrop = Bitmap.createBitmap(
                 originalBitmap,
+                cropLeft,
+                cropTop,
+                cropSize,
+                cropSize
+            );
+            scaledBitmap = Bitmap.createScaledBitmap(
+                inferenceCrop,
                 MODEL_WIDTH,
                 MODEL_HEIGHT,
                 true
@@ -246,20 +259,48 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
 
             inputBuffer.rewind();
             outputBuffer.clear();
+            long inferenceStartTime = SystemClock.elapsedRealtime();
             tfliteInterpreter.run(inputBuffer, outputBuffer);
+            long inferenceTimeMs = SystemClock.elapsedRealtime() - inferenceStartTime;
 
             outputBuffer.rewind();
-            byte[] maskBytes = new byte[MODEL_WIDTH * MODEL_HEIGHT];
+            int outputWidth = originalBitmap.getWidth() >= originalBitmap.getHeight()
+                ? MODEL_WIDTH
+                : Math.max(1, Math.round(
+                    MODEL_WIDTH * originalBitmap.getWidth() / (float) originalBitmap.getHeight()
+                ));
+            int outputHeight = originalBitmap.getHeight() >= originalBitmap.getWidth()
+                ? MODEL_HEIGHT
+                : Math.max(1, Math.round(
+                    MODEL_HEIGHT * originalBitmap.getHeight() / (float) originalBitmap.getWidth()
+                ));
+            int mappedCropSize = Math.min(outputWidth, outputHeight);
+            int offsetX = (outputWidth - mappedCropSize) / 2;
+            int offsetY = (outputHeight - mappedCropSize) / 2;
+            byte[] maskBytes = new byte[outputWidth * outputHeight];
+            int foregroundPixels = 0;
             for (int i = 0; i < MODEL_WIDTH * MODEL_HEIGHT; i++) {
                 float confidence = Math.max(0.0f, Math.min(1.0f, outputBuffer.getFloat()));
-                maskBytes[i] = (byte) Math.round(confidence * 255.0f);
+                if (confidence >= FOREGROUND_THRESHOLD) {
+                    foregroundPixels++;
+                }
+                int sourceX = i % MODEL_WIDTH;
+                int sourceY = i / MODEL_WIDTH;
+                int targetX = offsetX + sourceX * mappedCropSize / MODEL_WIDTH;
+                int targetY = offsetY + sourceY * mappedCropSize / MODEL_HEIGHT;
+                maskBytes[targetY * outputWidth + targetX] = (byte) Math.round(confidence * 255.0f);
             }
 
             String maskBase64 = Base64.encodeToString(maskBytes, Base64.NO_WRAP);
             WritableMap result = Arguments.createMap();
             result.putString("mask", maskBase64);
-            result.putInt("width", MODEL_WIDTH);
-            result.putInt("height", MODEL_HEIGHT);
+            result.putInt("width", outputWidth);
+            result.putInt("height", outputHeight);
+            result.putDouble(
+                "foregroundCoverage",
+                foregroundPixels / (double) (MODEL_WIDTH * MODEL_HEIGHT)
+            );
+            result.putDouble("inferenceTimeMs", inferenceTimeMs);
 
             promise.resolve(result);
         } catch (Exception e) {
@@ -268,13 +309,16 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
             if (scaledBitmap != originalBitmap) {
                 recycleBitmap(scaledBitmap);
             }
+            if (inferenceCrop != originalBitmap) {
+                recycleBitmap(inferenceCrop);
+            }
         }
     }
 
     private int calculateInSampleSize(int imageWidth, int imageHeight, int maxDimension) {
         int sampleSize = 1;
-        while (imageWidth / (sampleSize * 2) >= maxDimension
-            || imageHeight / (sampleSize * 2) >= maxDimension) {
+        while (imageWidth / sampleSize > maxDimension
+            || imageHeight / sampleSize > maxDimension) {
             sampleSize *= 2;
         }
         return sampleSize;

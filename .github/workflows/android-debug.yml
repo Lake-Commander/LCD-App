@@ -51,7 +51,13 @@ jobs:
         run: |
           chmod +x android/gradlew
           cd android
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --max-workers=2 -Dorg.gradle.parallel=false --stacktrace
+
+      - name: Verify APK includes the app bundle and segmentation model
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          unzip -Z -1 "$apk" | grep -Fxq 'assets/index.android.bundle'
+          unzip -lv "$apk" | grep -F 'assets/selfie_segmenter.tflite' | grep -Fq 'Stored'
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4

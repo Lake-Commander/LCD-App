@@ -7,11 +7,30 @@ shared-scene room entry point.
 ## Current functionality
 
 - Camera tab with front/back switching and photo cutout segmentation
+- VisionCamera pinch zoom, native tap-to-focus, exposure bias, torch, and flash controls
 - Skia compositing for the captured subject
 - Messages tab with a local conversation and message composer
 - Rooms tab with the initial shared-scene call entry point
 - Lightweight tab shell with no additional navigation dependency
 - Supabase client and persisted magic-link session foundation
+
+## Segmentation prototype
+
+The current segmentation milestone is still-photo cutout only: capture a photo,
+run the bundled 256x256 person model on-device, and composite its confidence
+mask over a solid replacement background. The inference input is center-cropped
+without stretching, and its mask is mapped back to the full photo aspect ratio.
+The camera screen shows processing stages, model inference/total time, and
+foreground-mask coverage to make device testing observable.
+
+This is not live segmentation, background selection, or image export. Validate
+the result on a fresh device APK before starting the realtime-call phase.
+
+Camera controls use the installed
+[VisionCamera](https://github.com/margelo/react-native-vision-camera) v5
+library APIs. Pinch zoom and tap-to-focus are native gestures; zoom buttons,
+exposure bias, torch, and still-capture flash are shown only when supported by
+the selected camera device.
 
 The messaging and room screens are intentionally local UI foundations at this
 stage. They are ready to connect to authentication, a messaging API, and WebRTC

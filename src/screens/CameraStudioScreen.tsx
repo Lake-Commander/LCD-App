@@ -13,6 +13,7 @@ import {
   useCameraDevice,
   useCameraPermission,
   usePhotoOutput,
+  type FlashMode,
 } from 'react-native-vision-camera';
 import { Skia, SkImage } from '@shopify/react-native-skia';
 import { CompositeCanvas } from '../components/CompositeCanvas';
@@ -28,7 +29,11 @@ interface SegmenterResult {
   mask: string;
   width: number;
   height: number;
+  foregroundCoverage: number;
+  inferenceTimeMs: number;
 }
+
+type ProcessingStage = 'idle' | 'capturing' | 'preparing' | 'segmenting' | 'compositing';
 
 interface SegmenterNativeModule {
   getModelStatus: () => Promise<SegmenterModelStatus>;
@@ -36,20 +41,39 @@ interface SegmenterNativeModule {
 }
 
 const SegmenterModule = NativeModules.SegmenterModule as SegmenterNativeModule | undefined;
+const FLASH_MODES: FlashMode[] = ['off', 'auto', 'on'];
 
 export function CameraStudioScreen() {
   const { hasPermission, requestPermission } = useCameraPermission();
   const [permissionChecked, setPermissionChecked] = useState(false);
   const [cameraPosition, setCameraPosition] = useState<'front' | 'back'>('front');
+  const [flashMode, setFlashMode] = useState<FlashMode>('auto');
+  const [torchEnabled, setTorchEnabled] = useState(false);
+  const [exposureBias, setExposureBias] = useState(0);
+  const [controlsExpanded, setControlsExpanded] = useState(false);
+  const [cameraControlError, setCameraControlError] = useState<string | null>(null);
   const [modelLoaded, setModelLoaded] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [processingStage, setProcessingStage] = useState<ProcessingStage>('idle');
+  const [segmentationDurationMs, setSegmentationDurationMs] = useState<number | null>(null);
+  const [inferenceTimeMs, setInferenceTimeMs] = useState<number | null>(null);
+  const [foregroundCoverage, setForegroundCoverage] = useState<number | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [localFrame, setLocalFrame] = useState<SkImage | null>(null);
   const [localMask, setLocalMask] = useState<SkImage | null>(null);
   const cameraRef = useRef<CameraRef>(null);
   const photoOutput = usePhotoOutput();
   const device = useCameraDevice(cameraPosition);
+
+  useEffect(() => {
+    setTorchEnabled(false);
+    setExposureBias(0);
+    setCameraControlError(null);
+  }, [device]);
+
+  useEffect(() => () => localFrame?.dispose(), [localFrame]);
+  useEffect(() => () => localMask?.dispose(), [localMask]);
 
   useEffect(() => {
     let isMounted = true;
@@ -103,20 +127,43 @@ export function CameraStudioScreen() {
   }, []);
 
   const captureAndSegment = useCallback(async () => {
-    if (!cameraRef.current || isProcessing || !modelLoaded || !SegmenterModule) return;
+    if (!cameraRef.current || !device || isProcessing || !modelLoaded || !SegmenterModule) return;
     try {
       setIsProcessing(true);
+      setProcessingStage('capturing');
       setCaptureError(null);
-      const photo = await photoOutput.capturePhoto({ flashMode: 'off' }, {});
+      setSegmentationDurationMs(null);
+      setInferenceTimeMs(null);
+      setForegroundCoverage(null);
+      setLocalFrame(null);
+      setLocalMask(null);
+      const photo = await photoOutput.capturePhoto({
+        flashMode: device.hasFlash ? flashMode : 'off',
+      }, {});
       try {
+        setProcessingStage('preparing');
         const path = await photo.saveToTemporaryFileAsync();
         const data = await Skia.Data.fromURI(path);
-        const frame = Skia.Image.MakeImageFromEncoded(data);
+        let frame: SkImage | null;
+        try {
+          frame = Skia.Image.MakeImageFromEncoded(data);
+        } finally {
+          data.dispose();
+        }
         if (!frame) throw new Error('Could not decode the captured photo.');
+
+        setLocalFrame(frame);
+        setLocalMask(null);
+
+        setProcessingStage('segmenting');
+        const segmentationStartedAt = Date.now();
         const result = await SegmenterModule.segmentPhotoFile(path);
         const mask = createSkiaMask(result.mask, result.width, result.height);
-        setLocalFrame(frame);
+        setProcessingStage('compositing');
         setLocalMask(mask);
+        setForegroundCoverage(result.foregroundCoverage);
+        setSegmentationDurationMs(Date.now() - segmentationStartedAt);
+        setInferenceTimeMs(result.inferenceTimeMs);
       } finally {
         photo.dispose();
       }
@@ -125,8 +172,54 @@ export function CameraStudioScreen() {
       setCaptureError(error instanceof Error ? error.message : String(error));
     } finally {
       setIsProcessing(false);
+      setProcessingStage('idle');
     }
-  }, [isProcessing, modelLoaded, photoOutput]);
+  }, [device, flashMode, isProcessing, modelLoaded, photoOutput]);
+
+  const adjustZoom = useCallback(async (direction: -1 | 1) => {
+    const controller = cameraRef.current?.controller;
+    if (!controller) {
+      setCameraControlError('Camera controls are not ready yet.');
+      return;
+    }
+
+    try {
+      setCameraControlError(null);
+      const nextZoom = Math.min(
+        controller.maxZoom,
+        Math.max(
+          controller.minZoom,
+          controller.zoom * (direction > 0 ? 1.25 : 0.8),
+        ),
+      );
+      await controller.setZoom(nextZoom);
+    } catch (error) {
+      setCameraControlError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
+  const adjustExposure = useCallback((direction: -1 | 1) => {
+    const cameraDevice = device;
+    if (!cameraDevice?.supportsExposureBias) return;
+    const step = 0.5;
+    setExposureBias((current) => Math.min(
+      cameraDevice.maxExposureBias,
+      Math.max(cameraDevice.minExposureBias, current + direction * step),
+    ));
+    setCameraControlError(null);
+  }, [device]);
+
+  const cycleFlashMode = useCallback(() => {
+    setFlashMode((current) => {
+      const index = FLASH_MODES.indexOf(current);
+      return FLASH_MODES[(index + 1) % FLASH_MODES.length];
+    });
+  }, []);
+
+  const flipCamera = useCallback(() => {
+    setCameraPosition((previous) => (previous === 'front' ? 'back' : 'front'));
+    setFlashMode('auto');
+  }, []);
 
   if (!permissionChecked) {
     return <StatusView message="Initializing LDC camera..." loading />;
@@ -144,7 +237,11 @@ export function CameraStudioScreen() {
         ref={cameraRef}
         style={StyleSheet.absoluteFill}
         device={device}
-        isActive
+        isActive={!localFrame}
+        enableNativeZoomGesture={device.maxZoom > device.minZoom}
+        enableNativeTapToFocusGesture={device.supportsFocusMetering}
+        torchMode={device.hasTorch && torchEnabled ? 'on' : 'off'}
+        exposure={device.supportsExposureBias ? exposureBias : undefined}
         outputs={[photoOutput]}
       />
       {localFrame && (
@@ -155,42 +252,193 @@ export function CameraStudioScreen() {
         />
       )}
 
-      <View style={styles.overlay}>
-        <Text style={styles.hudText}>LDC CAMERA STUDIO</Text>
-        <Text style={styles.subHudText}>Sensor: {cameraPosition.toUpperCase()}</Text>
-        <Text style={[styles.subHudText, modelLoaded ? styles.ready : styles.waiting]}>
-          Segmentation: {modelLoaded ? 'Ready' : modelError ? 'Unavailable' : 'Loading model...'}
-        </Text>
-        {modelError && <Text style={styles.errorText}>{modelError}</Text>}
-        {captureError && <Text style={styles.errorText}>{captureError}</Text>}
-      </View>
+      {!localFrame ? (
+        <>
+          <View style={styles.topBar}>
+            <View style={styles.brandBlock}>
+              <Text style={styles.eyebrow}>LDC CAMERA</Text>
+              <Text style={styles.cameraTitle}>
+                {cameraPosition === 'front' ? 'Selfie camera' : 'Main camera'}
+              </Text>
+            </View>
+            <View style={[styles.modelBadge, modelLoaded ? styles.modelReady : styles.modelWaiting]}>
+              <View style={[styles.statusDot, modelLoaded ? styles.statusDotReady : styles.statusDotWaiting]} />
+              <Text style={[styles.modelBadgeText, modelLoaded ? styles.ready : styles.waiting]}>
+                {modelLoaded ? 'CUTOUT READY' : modelError ? 'MODEL ERROR' : 'LOADING MODEL'}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[styles.settingsButton, controlsExpanded && styles.settingsButtonActive]}
+              onPress={() => setControlsExpanded((expanded) => !expanded)}
+              accessibilityRole="button"
+              accessibilityLabel={controlsExpanded ? 'Hide camera controls' : 'Show camera controls'}
+              accessibilityState={{ expanded: controlsExpanded }}
+            >
+              <Text style={styles.settingsGlyph}>☷</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.previewHint}>
+            <Text style={styles.previewHintText}>
+              {device.supportsFocusMetering ? 'Tap to focus  ·  Pinch to zoom' : 'Pinch to zoom'}
+            </Text>
+          </View>
+
+          {controlsExpanded && (
+            <View style={styles.controlsPanel}>
+              <View style={styles.panelHeading}>
+                <View>
+                  <Text style={styles.panelTitle}>PRO CONTROLS</Text>
+                  <Text style={styles.panelSubtitle}>Adjust the live camera preview</Text>
+                </View>
+                <Text style={styles.panelCamera}>{cameraPosition.toUpperCase()}</Text>
+              </View>
+
+              {device.maxZoom > device.minZoom && (
+                <View style={styles.controlRow}>
+                  <Text style={styles.controlLabel}>ZOOM</Text>
+                  <ControlButton label="−" onPress={() => adjustZoom(-1)} disabled={isProcessing} />
+                  <Text style={styles.controlHint}>Pinch or use buttons</Text>
+                  <ControlButton label="+" onPress={() => adjustZoom(1)} disabled={isProcessing} />
+                </View>
+              )}
+              {device.supportsExposureBias && (
+                <View style={styles.controlRow}>
+                  <Text style={styles.controlLabel}>EXPOSURE</Text>
+                  <ControlButton label="−" onPress={() => adjustExposure(-1)} disabled={isProcessing} />
+                  <Text style={styles.exposureValue}>{exposureBias > 0 ? '+' : ''}{exposureBias.toFixed(1)} EV</Text>
+                  <ControlButton label="+" onPress={() => adjustExposure(1)} disabled={isProcessing} />
+                  <TouchableOpacity
+                    style={styles.resetButton}
+                    onPress={() => setExposureBias(0)}
+                    disabled={isProcessing || exposureBias === 0}
+                  >
+                    <Text style={[styles.resetText, exposureBias === 0 && styles.resetTextDisabled]}>RESET</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+              {(device.hasFlash || device.hasTorch) && (
+                <View style={styles.controlRow}>
+                  {device.hasFlash && (
+                    <ControlButton
+                      label={`FLASH  ${flashMode.toUpperCase()}`}
+                      onPress={cycleFlashMode}
+                      disabled={isProcessing}
+                      active={flashMode !== 'off'}
+                    />
+                  )}
+                  {device.hasTorch && (
+                    <ControlButton
+                      label={`TORCH  ${torchEnabled ? 'ON' : 'OFF'}`}
+                      onPress={() => setTorchEnabled((enabled) => !enabled)}
+                      disabled={isProcessing}
+                      active={torchEnabled}
+                    />
+                  )}
+                </View>
+              )}
+            </View>
+          )}
+
+          {(modelError || captureError || cameraControlError) && (
+            <View style={styles.errorCard}>
+              <Text style={styles.errorTitle}>CAMERA STATUS</Text>
+              {modelError && <Text style={styles.errorText}>{modelError}</Text>}
+              {captureError && <Text style={styles.errorText}>{captureError}</Text>}
+              {cameraControlError && <Text style={styles.errorText}>{cameraControlError}</Text>}
+            </View>
+          )}
+        </>
+      ) : (
+        <View style={styles.reviewHeader}>
+          <Text style={styles.eyebrow}>CUTOUT PREVIEW</Text>
+          {isProcessing ? (
+            <View style={styles.processingCard}>
+              <ActivityIndicator size="small" color="#9bffe7" />
+              <View style={styles.processingCopy}>
+                <Text style={styles.processingTitle}>
+                  {processingStage === 'capturing' && 'Taking photo'}
+                  {processingStage === 'preparing' && 'Preparing image'}
+                  {processingStage === 'segmenting' && 'Finding the person'}
+                  {processingStage === 'compositing' && 'Building cutout'}
+                </Text>
+                <Text style={styles.processingSubtitle}>Running locally on this device</Text>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.reviewStats}>
+              {inferenceTimeMs !== null && (
+                <Text style={styles.statChip}>MODEL  {inferenceTimeMs} ms</Text>
+              )}
+              {segmentationDurationMs !== null && (
+                <Text style={styles.statChip}>TOTAL  {segmentationDurationMs} ms</Text>
+              )}
+              {foregroundCoverage !== null && (
+                <Text style={styles.statChip}>SUBJECT  {(foregroundCoverage * 100).toFixed(1)}%</Text>
+              )}
+            </View>
+          )}
+          {(modelError || captureError) && (
+            <View style={styles.errorCard}>
+              {modelError && <Text style={styles.errorText}>{modelError}</Text>}
+              {captureError && <Text style={styles.errorText}>{captureError}</Text>}
+            </View>
+          )}
+        </View>
+      )}
 
       <View style={styles.bottomBar}>
-        <TouchableOpacity style={styles.actionButton} onPress={() => setCameraPosition(
-          (previous) => (previous === 'front' ? 'back' : 'front'),
-        )}>
-          <Text style={styles.buttonText}>Flip</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.captureButton, (isProcessing || !modelLoaded) && styles.disabled]}
-          onPress={captureAndSegment}
-          disabled={isProcessing || !modelLoaded}
-        >
-          <Text style={styles.captureText}>
-            {isProcessing ? 'Working...' : modelLoaded ? 'Cutout' : 'Loading...'}
-          </Text>
-        </TouchableOpacity>
-        {localFrame && (
+        {!localFrame ? (
+          <>
+            <TouchableOpacity
+              style={[styles.roundControl, isProcessing && styles.disabled]}
+              disabled={isProcessing}
+              onPress={flipCamera}
+              accessibilityRole="button"
+              accessibilityLabel="Flip camera"
+            >
+              <Text style={styles.roundControlGlyph}>↻</Text>
+              <Text style={styles.roundControlLabel}>FLIP</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.captureButton, (isProcessing || !modelLoaded) && styles.captureButtonDisabled]}
+              onPress={captureAndSegment}
+              disabled={isProcessing || !modelLoaded}
+              accessibilityRole="button"
+              accessibilityLabel="Capture photo and create cutout"
+            >
+              {isProcessing ? (
+                <ActivityIndicator color="#10131a" />
+              ) : (
+                <View style={styles.captureInner} />
+              )}
+            </TouchableOpacity>
+            <View style={styles.captureSideInfo}>
+              <Text style={styles.captureSideTitle}>CUTOUT</Text>
+              <Text style={styles.captureSideSubtitle}>{modelLoaded ? 'PHOTO' : 'PREPARING'}</Text>
+            </View>
+          </>
+        ) : !isProcessing ? (
           <TouchableOpacity
-            style={styles.actionButton}
+            style={styles.retakeButton}
             onPress={() => {
               setLocalFrame(null);
               setLocalMask(null);
               setCaptureError(null);
+              setSegmentationDurationMs(null);
+              setInferenceTimeMs(null);
+              setForegroundCoverage(null);
             }}
+            accessibilityRole="button"
+            accessibilityLabel="Take another photo"
           >
-            <Text style={styles.buttonText}>Clear</Text>
+            <Text style={styles.retakeGlyph}>↻</Text>
+            <Text style={styles.retakeText}>TAKE ANOTHER PHOTO</Text>
           </TouchableOpacity>
+        ) : (
+          <View style={styles.processingFooter}>
+            <Text style={styles.processingFooterText}>YOUR PHOTO STAYS ON THIS DEVICE</Text>
+          </View>
         )}
       </View>
     </View>
@@ -210,21 +458,97 @@ function StatusView({ message, loading = false, error = false }: {
   );
 }
 
+function ControlButton({
+  label,
+  onPress,
+  disabled = false,
+  active = false,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  active?: boolean;
+}) {
+  return (
+    <TouchableOpacity
+      style={[
+        styles.controlButton,
+        active && styles.controlButtonActive,
+        disabled && styles.disabled,
+      ]}
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <Text style={[styles.controlButtonText, active && styles.controlButtonTextActive]}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#000' },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#121212', padding: 24 },
   text: { color: '#fff', marginTop: 12, fontSize: 14, textAlign: 'center' },
   statusErrorText: { color: '#ff7777', fontSize: 14, textAlign: 'center' },
-  overlay: { position: 'absolute', top: 24, left: 16, backgroundColor: 'rgba(0,0,0,0.7)', padding: 12, borderRadius: 10, borderLeftWidth: 3, borderLeftColor: '#00ffcc' },
-  hudText: { color: '#00ffcc', fontWeight: 'bold', fontSize: 12, letterSpacing: 1 },
-  subHudText: { color: '#aaa', fontSize: 11, marginTop: 4 },
-  ready: { color: '#00ffcc' },
-  waiting: { color: '#ffaa00' },
-  errorText: { color: '#ff7777', fontSize: 10, marginTop: 5, maxWidth: 250 },
-  bottomBar: { position: 'absolute', bottom: 28, left: 16, right: 16, flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center' },
-  actionButton: { backgroundColor: 'rgba(0,0,0,0.75)', borderColor: '#00ffcc', borderWidth: 1, paddingHorizontal: 18, paddingVertical: 11, borderRadius: 24 },
-  captureButton: { backgroundColor: '#00ffcc', paddingHorizontal: 28, paddingVertical: 15, borderRadius: 30 },
-  disabled: { backgroundColor: '#666' },
-  buttonText: { color: '#fff', fontWeight: '600' },
-  captureText: { color: '#000', fontWeight: 'bold', fontSize: 15 },
+  topBar: { position: 'absolute', top: 16, left: 16, right: 16, minHeight: 60, borderRadius: 20, backgroundColor: 'rgba(10,14,20,0.82)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  brandBlock: { flex: 1 },
+  eyebrow: { color: '#9bffe7', fontSize: 9, fontWeight: '800', letterSpacing: 1.6 },
+  cameraTitle: { color: '#fff', fontSize: 14, fontWeight: '700', marginTop: 3 },
+  modelBadge: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 14, borderWidth: 1 },
+  modelReady: { borderColor: 'rgba(88,230,188,0.3)', backgroundColor: 'rgba(40,150,118,0.17)' },
+  modelWaiting: { borderColor: 'rgba(255,188,91,0.3)', backgroundColor: 'rgba(180,111,35,0.18)' },
+  statusDot: { width: 6, height: 6, borderRadius: 3 },
+  statusDotReady: { backgroundColor: '#66edc4' },
+  statusDotWaiting: { backgroundColor: '#ffbd5b' },
+  modelBadgeText: { fontSize: 8, fontWeight: '800', letterSpacing: 0.6 },
+  ready: { color: '#9bffe7' },
+  waiting: { color: '#ffd08a' },
+  settingsButton: { width: 38, height: 38, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.07)', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
+  settingsButtonActive: { backgroundColor: 'rgba(62,222,179,0.18)', borderColor: 'rgba(111,255,213,0.5)' },
+  settingsGlyph: { color: '#fff', fontSize: 22, lineHeight: 25 },
+  previewHint: { position: 'absolute', top: 89, alignSelf: 'center', backgroundColor: 'rgba(8,11,16,0.58)', paddingHorizontal: 13, paddingVertical: 7, borderRadius: 14 },
+  previewHintText: { color: 'rgba(255,255,255,0.82)', fontSize: 10, fontWeight: '600', letterSpacing: 0.25 },
+  controlsPanel: { position: 'absolute', top: 126, left: 16, right: 16, padding: 14, borderRadius: 20, backgroundColor: 'rgba(13,17,23,0.94)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.15)', gap: 12 },
+  panelHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 1 },
+  panelTitle: { color: '#fff', fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
+  panelSubtitle: { color: '#9ba4b2', fontSize: 10, marginTop: 3 },
+  panelCamera: { color: '#9bffe7', fontSize: 9, fontWeight: '800', letterSpacing: 1, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 10, overflow: 'hidden', backgroundColor: 'rgba(63,216,175,0.12)' },
+  controlRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  controlLabel: { color: '#9ba4b2', fontSize: 9, fontWeight: '800', letterSpacing: 0.7, width: 62 },
+  exposureValue: { color: '#fff', fontSize: 11, fontWeight: '700', minWidth: 54, textAlign: 'center' },
+  controlHint: { flex: 1, color: '#aeb6c5', fontSize: 10, textAlign: 'center' },
+  controlButton: { minHeight: 36, minWidth: 38, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.14)', borderWidth: 1, paddingHorizontal: 12, borderRadius: 13 },
+  controlButtonActive: { backgroundColor: 'rgba(63,216,175,0.16)', borderColor: 'rgba(111,255,213,0.42)' },
+  controlButtonText: { color: '#e8edf3', fontSize: 10, fontWeight: '800', letterSpacing: 0.3 },
+  controlButtonTextActive: { color: '#9bffe7' },
+  resetButton: { minHeight: 32, justifyContent: 'center', paddingHorizontal: 5 },
+  resetText: { color: '#9bffe7', fontSize: 8, fontWeight: '800', letterSpacing: 0.6 },
+  resetTextDisabled: { color: '#68717d' },
+  errorCard: { position: 'absolute', bottom: 128, left: 16, right: 16, padding: 12, backgroundColor: 'rgba(75,22,28,0.92)', borderColor: 'rgba(255,119,119,0.42)', borderWidth: 1, borderRadius: 14 },
+  errorTitle: { color: '#ffb1b1', fontSize: 9, fontWeight: '800', letterSpacing: 1 },
+  errorText: { color: '#ffd7d7', fontSize: 10, marginTop: 5 },
+  reviewHeader: { position: 'absolute', top: 16, left: 16, right: 16, gap: 9 },
+  processingCard: { flexDirection: 'row', alignItems: 'center', gap: 11, padding: 14, borderRadius: 18, backgroundColor: 'rgba(10,14,20,0.9)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.13)' },
+  processingCopy: { flex: 1 },
+  processingTitle: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  processingSubtitle: { color: '#9ba4b2', fontSize: 10, marginTop: 3 },
+  reviewStats: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  statChip: { color: '#d8e0e8', backgroundColor: 'rgba(10,14,20,0.82)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', overflow: 'hidden', paddingHorizontal: 9, paddingVertical: 7, borderRadius: 12, fontSize: 9, fontWeight: '700', letterSpacing: 0.25 },
+  bottomBar: { position: 'absolute', bottom: 20, left: 22, right: 22, minHeight: 86, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 10, borderRadius: 26, backgroundColor: 'rgba(10,14,20,0.88)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)' },
+  roundControl: { width: 60, alignItems: 'center', justifyContent: 'center', gap: 2 },
+  roundControlGlyph: { color: '#fff', fontSize: 25, lineHeight: 29 },
+  roundControlLabel: { color: '#adb7c5', fontSize: 8, fontWeight: '800', letterSpacing: 1 },
+  captureButton: { width: 64, height: 64, borderRadius: 32, backgroundColor: '#8effdf', alignItems: 'center', justifyContent: 'center', borderWidth: 4, borderColor: 'rgba(255,255,255,0.88)', elevation: 5 },
+  captureInner: { width: 45, height: 45, borderRadius: 23, borderWidth: 2, borderColor: '#13352d', backgroundColor: '#8effdf' },
+  captureButtonDisabled: { backgroundColor: '#75877f', opacity: 0.75 },
+  captureSideInfo: { width: 60, alignItems: 'center', gap: 4 },
+  captureSideTitle: { color: '#fff', fontSize: 9, fontWeight: '800', letterSpacing: 1 },
+  captureSideSubtitle: { color: '#a9b5c3', fontSize: 8, fontWeight: '700', letterSpacing: 0.8 },
+  retakeButton: { flex: 1, minHeight: 54, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
+  retakeGlyph: { color: '#9bffe7', fontSize: 22 },
+  retakeText: { color: '#fff', fontSize: 11, fontWeight: '800', letterSpacing: 1 },
+  processingFooter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  processingFooterText: { color: '#b5c0cc', fontSize: 9, fontWeight: '700', letterSpacing: 1 },
+  disabled: { opacity: 0.5 },
 });
