@@ -34,6 +34,7 @@ interface SegmenterResult {
 }
 
 type ProcessingStage = 'idle' | 'capturing' | 'preparing' | 'segmenting' | 'compositing';
+type CaptureStep = 'subject' | 'scene' | 'composite';
 
 interface SegmenterNativeModule {
   getModelStatus: () => Promise<SegmenterModelStatus>;
@@ -46,7 +47,9 @@ const FLASH_MODES: FlashMode[] = ['off', 'auto', 'on'];
 export function CameraStudioScreen() {
   const { hasPermission, requestPermission } = useCameraPermission();
   const [permissionChecked, setPermissionChecked] = useState(false);
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [cameraPosition, setCameraPosition] = useState<'front' | 'back'>('front');
+  const [captureStep, setCaptureStep] = useState<CaptureStep>('subject');
   const [flashMode, setFlashMode] = useState<FlashMode>('auto');
   const [torchEnabled, setTorchEnabled] = useState(false);
   const [exposureBias, setExposureBias] = useState(0);
@@ -60,8 +63,11 @@ export function CameraStudioScreen() {
   const [inferenceTimeMs, setInferenceTimeMs] = useState<number | null>(null);
   const [foregroundCoverage, setForegroundCoverage] = useState<number | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
-  const [localFrame, setLocalFrame] = useState<SkImage | null>(null);
-  const [localMask, setLocalMask] = useState<SkImage | null>(null);
+  const [subjectFrame, setSubjectFrame] = useState<SkImage | null>(null);
+  const [subjectMask, setSubjectMask] = useState<SkImage | null>(null);
+  const [sceneFrame, setSceneFrame] = useState<SkImage | null>(null);
+  const [previewStarted, setPreviewStarted] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const cameraRef = useRef<CameraRef>(null);
   const photoOutput = usePhotoOutput();
   const device = useCameraDevice(cameraPosition);
@@ -70,10 +76,21 @@ export function CameraStudioScreen() {
     setTorchEnabled(false);
     setExposureBias(0);
     setCameraControlError(null);
+    setPreviewStarted(false);
+    setCameraError(null);
   }, [device]);
 
-  useEffect(() => () => localFrame?.dispose(), [localFrame]);
-  useEffect(() => () => localMask?.dispose(), [localMask]);
+  useEffect(() => {
+    if (captureStep === 'composite' || previewStarted) return undefined;
+    const timeout = setTimeout(() => {
+      setCameraError((current) => current ?? 'Camera preview did not start. Check camera permission and restart the app.');
+    }, 10_000);
+    return () => clearTimeout(timeout);
+  }, [cameraPosition, captureStep, device, previewStarted]);
+
+  useEffect(() => () => subjectFrame?.dispose(), [subjectFrame]);
+  useEffect(() => () => subjectMask?.dispose(), [subjectMask]);
+  useEffect(() => () => sceneFrame?.dispose(), [sceneFrame]);
 
   useEffect(() => {
     let isMounted = true;
@@ -81,7 +98,9 @@ export function CameraStudioScreen() {
       try {
         if (!hasPermission) await requestPermission();
       } catch (error) {
-        console.warn('Camera initialization failed:', error);
+        const message = error instanceof Error ? error.message : String(error);
+        setPermissionError(message);
+        console.warn('Camera permission request failed:', message);
       } finally {
         if (isMounted) setPermissionChecked(true);
       }
@@ -103,13 +122,21 @@ export function CameraStudioScreen() {
       };
     }
 
+    const loadingStartedAt = Date.now();
     const updateModelStatus = async () => {
       try {
         const status = await SegmenterModule.getModelStatus();
         if (!active) return;
         setModelLoaded(status.loaded);
-        setModelError(status.error);
+        if (status.error) {
+          setModelError(status.error);
+          return;
+        }
         if (status.loading) {
+          if (Date.now() - loadingStartedAt > 30_000) {
+            setModelError('Segmentation model did not finish loading. Restart the app and try again.');
+            return;
+          }
           timeout = setTimeout(updateModelStatus, 400);
         }
       } catch (error) {
@@ -127,16 +154,19 @@ export function CameraStudioScreen() {
   }, []);
 
   const captureAndSegment = useCallback(async () => {
-    if (!cameraRef.current || !device || isProcessing || !modelLoaded || !SegmenterModule) return;
+    if (
+      !cameraRef.current
+      || !device
+      || !previewStarted
+      || isProcessing
+      || (captureStep === 'subject' && (!modelLoaded || !SegmenterModule))
+      || captureStep === 'composite'
+    ) return;
+    let decodedImage: SkImage | null = null;
     try {
       setIsProcessing(true);
       setProcessingStage('capturing');
       setCaptureError(null);
-      setSegmentationDurationMs(null);
-      setInferenceTimeMs(null);
-      setForegroundCoverage(null);
-      setLocalFrame(null);
-      setLocalMask(null);
       const photo = await photoOutput.capturePhoto({
         flashMode: device.hasFlash ? flashMode : 'off',
       }, {});
@@ -144,23 +174,30 @@ export function CameraStudioScreen() {
         setProcessingStage('preparing');
         const path = await photo.saveToTemporaryFileAsync();
         const data = await Skia.Data.fromURI(path);
-        let frame: SkImage | null;
         try {
-          frame = Skia.Image.MakeImageFromEncoded(data);
+          decodedImage = Skia.Image.MakeImageFromEncoded(data);
         } finally {
           data.dispose();
         }
-        if (!frame) throw new Error('Could not decode the captured photo.');
+        if (!decodedImage) throw new Error('Could not decode the captured photo.');
 
-        setLocalFrame(frame);
-        setLocalMask(null);
+        if (captureStep === 'scene') {
+          setSceneFrame(decodedImage);
+          decodedImage = null;
+          setCaptureStep('composite');
+          return;
+        }
 
         setProcessingStage('segmenting');
         const segmentationStartedAt = Date.now();
+        if (!SegmenterModule) throw new Error('Native segmenter is missing. Rebuild and reinstall the app.');
         const result = await SegmenterModule.segmentPhotoFile(path);
         const mask = createSkiaMask(result.mask, result.width, result.height);
-        setProcessingStage('compositing');
-        setLocalMask(mask);
+        setSubjectFrame(decodedImage);
+        decodedImage = null;
+        setSubjectMask(mask);
+        setCaptureStep('scene');
+        setCameraPosition('back');
         setForegroundCoverage(result.foregroundCoverage);
         setSegmentationDurationMs(Date.now() - segmentationStartedAt);
         setInferenceTimeMs(result.inferenceTimeMs);
@@ -171,10 +208,30 @@ export function CameraStudioScreen() {
       console.error('Capture failed:', error);
       setCaptureError(error instanceof Error ? error.message : String(error));
     } finally {
+      decodedImage?.dispose();
       setIsProcessing(false);
       setProcessingStage('idle');
     }
-  }, [device, flashMode, isProcessing, modelLoaded, photoOutput]);
+  }, [captureStep, device, flashMode, isProcessing, modelLoaded, photoOutput, previewStarted]);
+
+  const retakeScene = useCallback(() => {
+    setSceneFrame(null);
+    setCaptureStep('scene');
+    setCameraPosition('back');
+    setCaptureError(null);
+  }, []);
+
+  const startOver = useCallback(() => {
+    setSceneFrame(null);
+    setSubjectFrame(null);
+    setSubjectMask(null);
+    setCaptureStep('subject');
+    setCameraPosition('front');
+    setCaptureError(null);
+    setForegroundCoverage(null);
+    setSegmentationDurationMs(null);
+    setInferenceTimeMs(null);
+  }, []);
 
   const adjustZoom = useCallback(async (direction: -1 | 1) => {
     const controller = cameraRef.current?.controller;
@@ -225,7 +282,25 @@ export function CameraStudioScreen() {
     return <StatusView message="Initializing LDC camera..." loading />;
   }
   if (!hasPermission) {
-    return <StatusView message="Camera permission was denied. Enable it in system settings." error />;
+    return (
+      <StatusView
+        message={permissionError ?? 'Camera permission is required to take photos.'}
+        error
+        buttonLabel="Try permission again"
+        onPress={async () => {
+          setPermissionChecked(false);
+          setPermissionError(null);
+          try {
+            const granted = await requestPermission();
+            if (!granted) setPermissionError('Camera permission was not granted. Enable it in system settings.');
+          } catch (error) {
+            setPermissionError(error instanceof Error ? error.message : String(error));
+          } finally {
+            setPermissionChecked(true);
+          }
+        }}
+      />
+    );
   }
   if (!device) {
     return <StatusView message={`Camera unavailable (${cameraPosition}).`} />;
@@ -237,36 +312,45 @@ export function CameraStudioScreen() {
         ref={cameraRef}
         style={StyleSheet.absoluteFill}
         device={device}
-        isActive={!localFrame}
+        isActive={captureStep !== 'composite'}
         enableNativeZoomGesture={device.maxZoom > device.minZoom}
         enableNativeTapToFocusGesture={device.supportsFocusMetering}
         torchMode={device.hasTorch && torchEnabled ? 'on' : 'off'}
         exposure={device.supportsExposureBias ? exposureBias : undefined}
         outputs={[photoOutput]}
+        onPreviewStarted={() => {
+          setPreviewStarted(true);
+          setCameraError(null);
+        }}
+        onError={(error) => {
+          setCameraError(error.message);
+          setPreviewStarted(false);
+        }}
       />
-      {localFrame && (
-        <CompositeCanvas
-          localFrame={localFrame}
-          localMask={localMask}
-          cameraPosition={cameraPosition}
-        />
+      {captureStep === 'composite' && sceneFrame && subjectFrame && subjectMask && (
+        <CompositeCanvas scene={sceneFrame} subject={subjectFrame} subjectMask={subjectMask} />
       )}
 
-      {!localFrame ? (
+      {captureStep !== 'composite' ? (
         <>
           <View style={styles.topBar}>
             <View style={styles.brandBlock}>
-              <Text style={styles.eyebrow}>LDC CAMERA</Text>
-              <Text style={styles.cameraTitle}>
-                {cameraPosition === 'front' ? 'Selfie camera' : 'Main camera'}
-              </Text>
+              <Text style={styles.eyebrow}>TWO-PERSON COMPOSITE</Text>
+              <Text style={styles.cameraTitle}>{captureStep === 'subject' ? '1. Capture the person' : '2. Capture the scene'}</Text>
             </View>
-            <View style={[styles.modelBadge, modelLoaded ? styles.modelReady : styles.modelWaiting]}>
-              <View style={[styles.statusDot, modelLoaded ? styles.statusDotReady : styles.statusDotWaiting]} />
-              <Text style={[styles.modelBadgeText, modelLoaded ? styles.ready : styles.waiting]}>
-                {modelLoaded ? 'CUTOUT READY' : modelError ? 'MODEL ERROR' : 'LOADING MODEL'}
-              </Text>
-            </View>
+            {captureStep === 'subject' ? (
+              <View style={[styles.modelBadge, modelLoaded ? styles.modelReady : styles.modelWaiting]}>
+                <View style={[styles.statusDot, modelLoaded ? styles.statusDotReady : styles.statusDotWaiting]} />
+                <Text style={[styles.modelBadgeText, modelLoaded ? styles.ready : styles.waiting]}>
+                  {modelLoaded ? 'CUTOUT READY' : modelError ? 'MODEL ERROR' : 'LOADING MODEL'}
+                </Text>
+              </View>
+            ) : (
+              <View style={[styles.modelBadge, styles.modelReady]}>
+                <View style={[styles.statusDot, styles.statusDotReady]} />
+                <Text style={[styles.modelBadgeText, styles.ready]}>BACKGROUND</Text>
+              </View>
+            )}
             <TouchableOpacity
               style={[styles.settingsButton, controlsExpanded && styles.settingsButtonActive]}
               onPress={() => setControlsExpanded((expanded) => !expanded)}
@@ -280,9 +364,18 @@ export function CameraStudioScreen() {
 
           <View style={styles.previewHint}>
             <Text style={styles.previewHintText}>
-              {device.supportsFocusMetering ? 'Tap to focus  ·  Pinch to zoom' : 'Pinch to zoom'}
+              {captureStep === 'subject'
+                ? 'Frame the person to add  ·  Tap focus  ·  Pinch zoom'
+                : 'Photographer’s environment becomes the background'}
             </Text>
           </View>
+
+          {!previewStarted && !cameraError && (
+            <View style={styles.cameraStarting}>
+              <ActivityIndicator size="small" color="#9bffe7" />
+              <Text style={styles.cameraStartingText}>Starting camera preview…</Text>
+            </View>
+          )}
 
           {controlsExpanded && (
             <View style={styles.controlsPanel}>
@@ -340,55 +433,35 @@ export function CameraStudioScreen() {
             </View>
           )}
 
-          {(modelError || captureError || cameraControlError) && (
+          {((captureStep === 'subject' && modelError) || captureError || cameraControlError || cameraError) && (
             <View style={styles.errorCard}>
               <Text style={styles.errorTitle}>CAMERA STATUS</Text>
-              {modelError && <Text style={styles.errorText}>{modelError}</Text>}
+              {captureStep === 'subject' && modelError && <Text style={styles.errorText}>{modelError}</Text>}
               {captureError && <Text style={styles.errorText}>{captureError}</Text>}
               {cameraControlError && <Text style={styles.errorText}>{cameraControlError}</Text>}
+              {cameraError && <Text style={styles.errorText}>{cameraError}</Text>}
             </View>
           )}
         </>
       ) : (
         <View style={styles.reviewHeader}>
-          <Text style={styles.eyebrow}>CUTOUT PREVIEW</Text>
-          {isProcessing ? (
-            <View style={styles.processingCard}>
-              <ActivityIndicator size="small" color="#9bffe7" />
-              <View style={styles.processingCopy}>
-                <Text style={styles.processingTitle}>
-                  {processingStage === 'capturing' && 'Taking photo'}
-                  {processingStage === 'preparing' && 'Preparing image'}
-                  {processingStage === 'segmenting' && 'Finding the person'}
-                  {processingStage === 'compositing' && 'Building cutout'}
-                </Text>
-                <Text style={styles.processingSubtitle}>Running locally on this device</Text>
-              </View>
-            </View>
-          ) : (
-            <View style={styles.reviewStats}>
-              {inferenceTimeMs !== null && (
-                <Text style={styles.statChip}>MODEL  {inferenceTimeMs} ms</Text>
-              )}
-              {segmentationDurationMs !== null && (
-                <Text style={styles.statChip}>TOTAL  {segmentationDurationMs} ms</Text>
-              )}
-              {foregroundCoverage !== null && (
-                <Text style={styles.statChip}>SUBJECT  {(foregroundCoverage * 100).toFixed(1)}%</Text>
-              )}
-            </View>
-          )}
-          {(modelError || captureError) && (
+          <Text style={styles.eyebrow}>COMPOSITE PREVIEW</Text>
+          <Text style={styles.cameraTitle}>Drag to place · Pinch to resize</Text>
+          <View style={styles.reviewStats}>
+            {inferenceTimeMs !== null && <Text style={styles.statChip}>MODEL  {inferenceTimeMs} ms</Text>}
+            {segmentationDurationMs !== null && <Text style={styles.statChip}>TOTAL  {segmentationDurationMs} ms</Text>}
+            {foregroundCoverage !== null && <Text style={styles.statChip}>SUBJECT  {(foregroundCoverage * 100).toFixed(1)}%</Text>}
+          </View>
+          {captureError && (
             <View style={styles.errorCard}>
-              {modelError && <Text style={styles.errorText}>{modelError}</Text>}
-              {captureError && <Text style={styles.errorText}>{captureError}</Text>}
+              <Text style={styles.errorText}>{captureError}</Text>
             </View>
           )}
         </View>
       )}
 
       <View style={styles.bottomBar}>
-        {!localFrame ? (
+        {captureStep !== 'composite' ? (
           <>
             <TouchableOpacity
               style={[styles.roundControl, isProcessing && styles.disabled]}
@@ -401,11 +474,11 @@ export function CameraStudioScreen() {
               <Text style={styles.roundControlLabel}>FLIP</Text>
             </TouchableOpacity>
             <TouchableOpacity
-              style={[styles.captureButton, (isProcessing || !modelLoaded) && styles.captureButtonDisabled]}
+              style={[styles.captureButton, (isProcessing || !previewStarted || (captureStep === 'subject' && !modelLoaded)) && styles.captureButtonDisabled]}
               onPress={captureAndSegment}
-              disabled={isProcessing || !modelLoaded}
+              disabled={isProcessing || !previewStarted || (captureStep === 'subject' && !modelLoaded)}
               accessibilityRole="button"
-              accessibilityLabel="Capture photo and create cutout"
+              accessibilityLabel={captureStep === 'subject' ? 'Capture person and create cutout' : 'Capture background scene'}
             >
               {isProcessing ? (
                 <ActivityIndicator color="#10131a" />
@@ -414,30 +487,25 @@ export function CameraStudioScreen() {
               )}
             </TouchableOpacity>
             <View style={styles.captureSideInfo}>
-              <Text style={styles.captureSideTitle}>CUTOUT</Text>
-              <Text style={styles.captureSideSubtitle}>{modelLoaded ? 'PHOTO' : 'PREPARING'}</Text>
+              <Text style={styles.captureSideTitle}>{captureStep === 'subject' ? 'PERSON' : 'SCENE'}</Text>
+              <Text style={styles.captureSideSubtitle}>
+                {isProcessing
+                  ? processingStage === 'segmenting' ? 'CUTTING OUT' : 'PROCESSING'
+                  : !previewStarted ? 'CAMERA STARTING'
+                    : captureStep === 'subject' ? modelLoaded ? 'PHOTO 1 OF 2' : 'MODEL LOADING' : 'PHOTO 2 OF 2'}
+              </Text>
             </View>
           </>
-        ) : !isProcessing ? (
-          <TouchableOpacity
-            style={styles.retakeButton}
-            onPress={() => {
-              setLocalFrame(null);
-              setLocalMask(null);
-              setCaptureError(null);
-              setSegmentationDurationMs(null);
-              setInferenceTimeMs(null);
-              setForegroundCoverage(null);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Take another photo"
-          >
-            <Text style={styles.retakeGlyph}>↻</Text>
-            <Text style={styles.retakeText}>TAKE ANOTHER PHOTO</Text>
-          </TouchableOpacity>
         ) : (
-          <View style={styles.processingFooter}>
-            <Text style={styles.processingFooterText}>YOUR PHOTO STAYS ON THIS DEVICE</Text>
+          <View style={styles.compositeActions}>
+            <TouchableOpacity style={styles.compositeAction} onPress={retakeScene}>
+              <Text style={styles.retakeGlyph}>↻</Text>
+              <Text style={styles.retakeText}>RETAKE SCENE</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.compositeAction} onPress={startOver}>
+              <Text style={styles.retakeGlyph}>＋</Text>
+              <Text style={styles.retakeText}>NEW PERSON</Text>
+            </TouchableOpacity>
           </View>
         )}
       </View>
@@ -445,15 +513,28 @@ export function CameraStudioScreen() {
   );
 }
 
-function StatusView({ message, loading = false, error = false }: {
+function StatusView({
+  message,
+  loading = false,
+  error = false,
+  buttonLabel,
+  onPress,
+}: {
   message: string;
   loading?: boolean;
   error?: boolean;
+  buttonLabel?: string;
+  onPress?: () => void;
 }) {
   return (
     <View style={styles.center}>
       {loading && <ActivityIndicator size="large" color="#00ffcc" />}
       <Text style={error ? styles.statusErrorText : styles.text}>{message}</Text>
+      {buttonLabel && onPress && (
+        <TouchableOpacity style={styles.permissionButton} onPress={onPress}>
+          <Text style={styles.permissionButtonText}>{buttonLabel}</Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
@@ -509,6 +590,8 @@ const styles = StyleSheet.create({
   settingsGlyph: { color: '#fff', fontSize: 22, lineHeight: 25 },
   previewHint: { position: 'absolute', top: 89, alignSelf: 'center', backgroundColor: 'rgba(8,11,16,0.58)', paddingHorizontal: 13, paddingVertical: 7, borderRadius: 14 },
   previewHintText: { color: 'rgba(255,255,255,0.82)', fontSize: 10, fontWeight: '600', letterSpacing: 0.25 },
+  cameraStarting: { position: 'absolute', top: '48%', alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: 'rgba(10,14,20,0.82)', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 16 },
+  cameraStartingText: { color: '#fff', fontSize: 11 },
   controlsPanel: { position: 'absolute', top: 126, left: 16, right: 16, padding: 14, borderRadius: 20, backgroundColor: 'rgba(13,17,23,0.94)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.15)', gap: 12 },
   panelHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 1 },
   panelTitle: { color: '#fff', fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
@@ -536,6 +619,8 @@ const styles = StyleSheet.create({
   reviewStats: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   statChip: { color: '#d8e0e8', backgroundColor: 'rgba(10,14,20,0.82)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', overflow: 'hidden', paddingHorizontal: 9, paddingVertical: 7, borderRadius: 12, fontSize: 9, fontWeight: '700', letterSpacing: 0.25 },
   bottomBar: { position: 'absolute', bottom: 20, left: 22, right: 22, minHeight: 86, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 10, borderRadius: 26, backgroundColor: 'rgba(10,14,20,0.88)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)' },
+  compositeActions: { flex: 1, flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center' },
+  compositeAction: { minHeight: 56, flex: 1, alignItems: 'center', justifyContent: 'center', gap: 1 },
   roundControl: { width: 60, alignItems: 'center', justifyContent: 'center', gap: 2 },
   roundControlGlyph: { color: '#fff', fontSize: 25, lineHeight: 29 },
   roundControlLabel: { color: '#adb7c5', fontSize: 8, fontWeight: '800', letterSpacing: 1 },
@@ -545,10 +630,9 @@ const styles = StyleSheet.create({
   captureSideInfo: { width: 60, alignItems: 'center', gap: 4 },
   captureSideTitle: { color: '#fff', fontSize: 9, fontWeight: '800', letterSpacing: 1 },
   captureSideSubtitle: { color: '#a9b5c3', fontSize: 8, fontWeight: '700', letterSpacing: 0.8 },
-  retakeButton: { flex: 1, minHeight: 54, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
   retakeGlyph: { color: '#9bffe7', fontSize: 22 },
   retakeText: { color: '#fff', fontSize: 11, fontWeight: '800', letterSpacing: 1 },
-  processingFooter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  processingFooterText: { color: '#b5c0cc', fontSize: 9, fontWeight: '700', letterSpacing: 1 },
+  permissionButton: { marginTop: 20, borderRadius: 18, backgroundColor: '#8effdf', paddingHorizontal: 20, paddingVertical: 12 },
+  permissionButtonText: { color: '#10131a', fontWeight: '700' },
   disabled: { opacity: 0.5 },
 });

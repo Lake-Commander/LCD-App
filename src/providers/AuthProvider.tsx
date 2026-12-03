@@ -22,19 +22,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!supabase) return;
     let active = true;
-    supabase.auth.getSession().then(({ data, error }) => {
-      if (error) console.warn('Supabase session restore failed:', error.message);
+    const timeout = setTimeout(() => {
       if (active) {
-        setSession(data.session);
+        console.warn('Supabase session restore timed out; showing the sign-in screen.');
         setLoading(false);
       }
-    });
+    }, 10_000);
+    supabase.auth.getSession()
+      .then(({ data, error }) => {
+        if (error) throw error;
+        if (active) setSession(data.session);
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn('Supabase session restore failed:', message);
+      })
+      .finally(() => {
+        clearTimeout(timeout);
+        if (active) setLoading(false);
+      });
     const { data: subscription } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
       setLoading(false);
     });
     return () => {
       active = false;
+      clearTimeout(timeout);
       subscription.subscription.unsubscribe();
     };
   }, []);

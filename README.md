@@ -6,9 +6,9 @@ shared-scene room entry point.
 
 ## Current functionality
 
-- Camera tab with front/back switching and photo cutout segmentation
+- Two-shot camera flow: segment a person, capture the photographer's scene, and merge them locally
 - VisionCamera pinch zoom, native tap-to-focus, exposure bias, torch, and flash controls
-- Skia compositing for the captured subject
+- Draggable/pinch-scalable Skia composite with the full scene photo kept as the background
 - Messages tab with a local conversation and message composer
 - Rooms tab with the initial shared-scene call entry point
 - Lightweight tab shell with no additional navigation dependency
@@ -16,15 +16,19 @@ shared-scene room entry point.
 
 ## Segmentation prototype
 
-The current segmentation milestone is still-photo cutout only: capture a photo,
-run the bundled 256x256 person model on-device, and composite its confidence
-mask over a solid replacement background. The inference input is center-cropped
-without stretching, and its mask is mapped back to the full photo aspect ratio.
-The camera screen shows processing stages, model inference/total time, and
-foreground-mask coverage to make device testing observable.
+The camera prototype now uses two photos in sequence. First, capture the person
+to add; the bundled 256x256 person model creates their mask on-device. Then
+capture the photographer's scene with the rear camera. The complete scene photo
+stays untouched underneath the cutout. In the composite, drag with one finger
+to place the added person and pinch with two fingers to resize. Use **Retake
+scene** to keep the person and replace the background, or **New person** to
+start over.
 
-This is not live segmentation, background selection, or image export. Validate
-the result on a fresh device APK before starting the realtime-call phase.
+This is a local, visual prototype: it does not yet transfer photos between
+phones, export the merged image, or perform automatic perspective/lighting
+matching. The camera tab remains available while Supabase restores a session so
+this offline flow can be tested independently. Messages and rooms still use
+the configured authentication flow.
 
 Camera controls use the installed
 [VisionCamera](https://github.com/margelo/react-native-vision-camera) v5

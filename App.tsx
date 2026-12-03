@@ -23,29 +23,15 @@ function AppShell() {
   const { configured, loading, user } = useAuth();
   const [activeTab, setActiveTab] = useState<Tab>('camera');
 
-  if (configured && loading) {
-    return (
-      <SafeAreaView style={styles.safeArea}>
-        <StatusBar barStyle="light-content" />
-        <View style={styles.loading}><Text style={styles.loadingText}>Connecting to LDC...</Text></View>
-      </SafeAreaView>
-    );
-  }
-
-  if (configured && !user) {
-    return (
-      <SafeAreaView style={styles.safeArea}>
-        <StatusBar barStyle="light-content" />
-        <AuthScreen />
-      </SafeAreaView>
-    );
-  }
-
   const screen = activeTab === 'camera'
     ? <CameraStudioScreen />
-    : activeTab === 'messages'
-      ? <MessagesScreen />
-      : <RoomsScreen />;
+    : configured && loading
+      ? <View style={styles.loading}><Text style={styles.loadingText}>Connecting to LDC...</Text></View>
+      : configured && !user
+        ? <AuthScreen />
+        : activeTab === 'messages'
+          ? <MessagesScreen />
+          : <RoomsScreen />;
 
   return (
     <SafeAreaView style={styles.safeArea}>

@@ -1,112 +1,195 @@
-import React, { useMemo } from 'react';
-import { StyleSheet, View, Dimensions } from 'react-native';
+import React, { useRef, useState } from 'react';
+import {
+  PanResponder,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+} from 'react-native';
 import {
   Canvas,
+  Group,
   Image as SkiaImage,
   Paint,
-  Group,
-  SkImage,
   Rect,
+  SkImage,
 } from '@shopify/react-native-skia';
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-
 interface CompositeCanvasProps {
-  localFrame: SkImage | null;
-  localMask: SkImage | null;
-  cameraPosition?: 'front' | 'back';
-  backgroundColor?: string;
+  scene: SkImage;
+  subject: SkImage;
+  subjectMask: SkImage;
 }
 
-export const CompositeCanvas: React.FC<CompositeCanvasProps> = ({
-  localFrame,
-  localMask,
-  cameraPosition = 'front',
-  backgroundColor = '#10101a',
-}) => {
-  // Compute transform metrics to preserve aspect ratio (cover mode)
-  const layout = useMemo(() => {
-    if (!localFrame) return null;
+interface CanvasSize {
+  width: number;
+  height: number;
+}
 
-    const imgWidth = localFrame.width();
-    const imgHeight = localFrame.height();
+interface SubjectTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
 
-    // Calculate scale ratio to cover portrait screen
-    const scale = Math.max(SCREEN_WIDTH / imgWidth, SCREEN_HEIGHT / imgHeight);
-    const scaledWidth = imgWidth * scale;
-    const scaledHeight = imgHeight * scale;
+interface GestureStart {
+  transform: SubjectTransform;
+  distance: number | null;
+}
 
-    // Center image on screen
-    const offsetX = (SCREEN_WIDTH - scaledWidth) / 2;
-    const offsetY = (SCREEN_HEIGHT - scaledHeight) / 2;
+const INITIAL_TRANSFORM: SubjectTransform = { x: 0, y: 0, scale: 1 };
 
-    return {
-      x: offsetX,
-      y: offsetY,
-      width: scaledWidth,
-      height: scaledHeight,
-    };
-  }, [localFrame]);
+function coverRect(image: SkImage, size: CanvasSize) {
+  const scale = Math.max(size.width / image.width(), size.height / image.height());
+  const width = image.width() * scale;
+  const height = image.height() * scale;
+  return {
+    x: (size.width - width) / 2,
+    y: (size.height - height) / 2,
+    width,
+    height,
+  };
+}
 
-  // Mirror front camera horizontally to match live viewfinder intuition
-  const groupTransforms = useMemo(() => {
-    if (cameraPosition === 'front') {
-      return [
-        { translateX: SCREEN_WIDTH },
-        { scaleX: -1 },
-      ];
-    }
-    return [];
-  }, [cameraPosition]);
+function touchDistance(touches: readonly { pageX: number; pageY: number }[]) {
+  if (touches.length < 2) return null;
+  return Math.hypot(
+    touches[0].pageX - touches[1].pageX,
+    touches[0].pageY - touches[1].pageY,
+  );
+}
+
+export function CompositeCanvas({ scene, subject, subjectMask }: CompositeCanvasProps) {
+  const [canvasSize, setCanvasSize] = useState<CanvasSize>({ width: 0, height: 0 });
+  const [transform, setTransform] = useState(INITIAL_TRANSFORM);
+  const transformRef = useRef(INITIAL_TRANSFORM);
+  const gestureStart = useRef<GestureStart>({
+    transform: INITIAL_TRANSFORM,
+    distance: null,
+  });
+
+  const responder = useRef(PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: (event) => {
+      gestureStart.current = {
+        transform: transformRef.current,
+        distance: touchDistance(event.nativeEvent.touches),
+      };
+    },
+    onPanResponderMove: (event, gestureState) => {
+      const distance = touchDistance(event.nativeEvent.touches);
+      let start = gestureStart.current;
+      if (distance !== null && start.distance === null) {
+        start = { transform: transformRef.current, distance };
+        gestureStart.current = start;
+        return;
+      }
+      if (distance === null && start.distance !== null) {
+        gestureStart.current = { transform: transformRef.current, distance: null };
+        return;
+      }
+      let next: SubjectTransform;
+
+      if (distance !== null && start.distance !== null && start.distance > 0) {
+        next = {
+          ...start.transform,
+          scale: Math.max(0.35, Math.min(3, start.transform.scale * distance / start.distance)),
+        };
+      } else {
+        next = {
+          ...start.transform,
+          x: start.transform.x + gestureState.dx,
+          y: start.transform.y + gestureState.dy,
+        };
+      }
+
+      transformRef.current = next;
+      setTransform(next);
+    },
+    onPanResponderRelease: () => {
+      gestureStart.current = { transform: transformRef.current, distance: null };
+    },
+    onPanResponderTerminate: () => {
+      gestureStart.current = { transform: transformRef.current, distance: null };
+    },
+  })).current;
+
+  const onLayout = (event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+    setCanvasSize((previous) => (
+      previous.width === width && previous.height === height
+        ? previous
+        : { width, height }
+    ));
+  };
+
+  const sceneRect = canvasSize.width > 0 ? coverRect(scene, canvasSize) : null;
+  const subjectAspectRatio = subject.width() / subject.height();
+  const subjectWidth = Math.min(canvasSize.width * 0.62, canvasSize.height * 0.48 * subjectAspectRatio);
+  const subjectHeight = subjectAspectRatio > 0 ? subjectWidth / subjectAspectRatio : 0;
+  const subjectCenterX = canvasSize.width / 2 + transform.x;
+  const subjectCenterY = canvasSize.height * 0.64 + transform.y;
+  const subjectRect = {
+    x: canvasSize.width / 2 - subjectWidth / 2,
+    y: canvasSize.height * 0.64 - subjectHeight / 2,
+    width: subjectWidth,
+    height: subjectHeight,
+  };
+  const subjectTransform = [
+    { translateX: subjectCenterX },
+    { translateY: subjectCenterY },
+    { scale: transform.scale },
+    { translateX: -canvasSize.width / 2 },
+    { translateY: -canvasSize.height * 0.64 },
+  ];
 
   return (
-    <View style={StyleSheet.absoluteFill}>
-      <Canvas style={styles.canvas}>
-        {/* Layer 1: Background Canvas */}
+    <View style={styles.container} onLayout={onLayout} {...responder.panHandlers}>
+      <Canvas style={StyleSheet.absoluteFill}>
         <Rect
           x={0}
           y={0}
-          width={SCREEN_WIDTH}
-          height={SCREEN_HEIGHT}
-          color={backgroundColor}
+          width={canvasSize.width}
+          height={canvasSize.height}
+          color="#111820"
         />
-
-        {/* Layer 2: Proportionally Transformed Cutout */}
-        {localFrame && layout && (
-          <Group transform={groupTransforms}>
-            <Group layer>
-              <SkiaImage
-                image={localFrame}
-                x={layout.x}
-                y={layout.y}
-                width={layout.width}
-                height={layout.height}
-                fit="contain"
-              />
-
-              {localMask && (
-                <SkiaImage
-                  image={localMask}
-                  x={layout.x}
-                  y={layout.y}
-                  width={layout.width}
-                  height={layout.height}
-                  fit="fill"
-                >
-                  <Paint blendMode="dstIn" />
-                </SkiaImage>
-              )}
-            </Group>
+        {sceneRect && (
+          <SkiaImage
+            image={scene}
+            x={sceneRect.x}
+            y={sceneRect.y}
+            width={sceneRect.width}
+            height={sceneRect.height}
+            fit="contain"
+          />
+        )}
+        {canvasSize.width > 0 && (
+          <Group transform={subjectTransform} layer>
+            <SkiaImage
+              image={subject}
+              x={subjectRect.x}
+              y={subjectRect.y}
+              width={subjectRect.width}
+              height={subjectRect.height}
+              fit="contain"
+            />
+            <SkiaImage
+              image={subjectMask}
+              x={subjectRect.x}
+              y={subjectRect.y}
+              width={subjectRect.width}
+              height={subjectRect.height}
+              fit="fill"
+            >
+              <Paint blendMode="dstIn" />
+            </SkiaImage>
           </Group>
         )}
       </Canvas>
     </View>
   );
-};
+}
 
 const styles = StyleSheet.create({
-  canvas: {
-    width: SCREEN_WIDTH,
-    height: SCREEN_HEIGHT,
-  },
+  container: StyleSheet.absoluteFill,
 });
