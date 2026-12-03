@@ -34,7 +34,7 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
     private final int MODEL_WIDTH = 256;
     private final int MODEL_HEIGHT = 256;
     private final int CHANNELS = 3;
-    private final int MAX_INFERENCE_IMAGE_SIZE = 1024;
+    private final int MAX_INFERENCE_IMAGE_SIZE = 512;
     private final float FOREGROUND_THRESHOLD = 0.5f;
 
     private final ByteBuffer inputBuffer;
@@ -76,7 +76,7 @@ public class SegmenterModule extends ReactContextBaseJavaModule {
     private void initializeInterpreter(boolean systemRuntimeOnly) {
         try {
             MappedByteBuffer modelBuffer = loadModelFile("selfie_segmenter.tflite");
-            InterpreterApi.Options options = new InterpreterApi.Options().setNumThreads(4);
+            InterpreterApi.Options options = new InterpreterApi.Options().setNumThreads(2);
             if (systemRuntimeOnly) {
                 options.setRuntime(TfLiteRuntime.FROM_SYSTEM_ONLY);
             }

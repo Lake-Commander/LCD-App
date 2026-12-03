@@ -41,6 +41,18 @@ interface SegmenterNativeModule {
   segmentPhotoFile: (path: string) => Promise<SegmenterResult>;
 }
 
+function withTimeout<T>(promise: Promise<T>, milliseconds: number, timeoutMessage: string): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error(timeoutMessage)), milliseconds);
+    }),
+  ]).finally(() => {
+    if (timeout) clearTimeout(timeout);
+  });
+}
+
 const SegmenterModule = NativeModules.SegmenterModule as SegmenterNativeModule | undefined;
 const FLASH_MODES: FlashMode[] = ['off', 'auto', 'on'];
 
@@ -79,6 +91,11 @@ export function CameraStudioScreen() {
     setPreviewStarted(false);
     setCameraError(null);
   }, [device]);
+
+  useEffect(() => {
+    if (captureStep !== 'composite' && previewStarted) return;
+    setTorchEnabled(false);
+  }, [captureStep, previewStarted]);
 
   useEffect(() => {
     if (captureStep === 'composite' || previewStarted) return undefined;
@@ -164,6 +181,7 @@ export function CameraStudioScreen() {
     ) return;
     let decodedImage: SkImage | null = null;
     try {
+      setTorchEnabled(false);
       setIsProcessing(true);
       setProcessingStage('capturing');
       setCaptureError(null);
@@ -191,7 +209,11 @@ export function CameraStudioScreen() {
         setProcessingStage('segmenting');
         const segmentationStartedAt = Date.now();
         if (!SegmenterModule) throw new Error('Native segmenter is missing. Rebuild and reinstall the app.');
-        const result = await SegmenterModule.segmentPhotoFile(path);
+        const result = await withTimeout(
+          SegmenterModule.segmentPhotoFile(path),
+          20_000,
+          'Segmentation took too long. Retake the photo in better light with the person centered.',
+        );
         const mask = createSkiaMask(result.mask, result.width, result.height);
         setSubjectFrame(decodedImage);
         decodedImage = null;
@@ -315,7 +337,15 @@ export function CameraStudioScreen() {
         isActive={captureStep !== 'composite'}
         enableNativeZoomGesture={device.maxZoom > device.minZoom}
         enableNativeTapToFocusGesture={device.supportsFocusMetering}
-        torchMode={device.hasTorch && torchEnabled ? 'on' : 'off'}
+        torchMode={
+          device.hasTorch
+          && torchEnabled
+          && previewStarted
+          && captureStep !== 'composite'
+          && !isProcessing
+            ? 'on'
+            : 'off'
+        }
         exposure={device.supportsExposureBias ? exposureBias : undefined}
         outputs={[photoOutput]}
         onPreviewStarted={() => {
